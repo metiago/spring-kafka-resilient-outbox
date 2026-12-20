@@ -1,0 +1,32 @@
+spring:
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/shop_api}
+    username: ${DATABASE_USER:shop}
+    password: ${DATABASE_PASSWORD:shop}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  sql:
+    init:
+      mode: always
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.DelegatingByTopicSerializer
+      properties:
+        spring.kafka.value.serialization.bytopic.config: .*-retry-.*:org.springframework.kafka.support.serializer.JacksonJsonSerializer, .*-dlt:org.springframework.kafka.support.serializer.JacksonJsonSerializer
+        spring.kafka.value.serialization.bytopic.default: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: shop-api
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        spring.json.value.default.type: com.example.main.dto.ShopDTO
+        spring.json.use.type.headers: false
+
+outbox:
+  poll-interval: 1000
+  batch-size: 100
