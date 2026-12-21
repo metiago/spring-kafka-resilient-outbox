@@ -12,6 +12,7 @@
     <modules>
         <module>shop-api</module>
         <module>shop-validator</module>
+        <module>shop-payment</module>
     </modules>
 
     <build>

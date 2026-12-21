@@ -6,6 +6,7 @@ import com.example.main.repository.ProcessedEventRepository;
 import com.example.main.repository.ProductRepository;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,9 +27,13 @@ public class ReceiveKafkaMessage {
     private static final Logger LOGGER = LoggerFactory.getLogger(ReceiveKafkaMessage.class);
 
     public static final String SHOP_TOPIC = "SHOP_TOPIC";
+    public static final String STOCK_RESERVED_TOPIC = "SHOP_STOCK_RESERVED_TOPIC";
+    public static final String PAYMENT_FAILED_TOPIC = "SHOP_PAYMENT_FAILED_TOPIC";
     public static final String EVENT_TOPIC = "SHOP_TOPIC_EVENT";
+    public static final String STOCK_RESERVED = "STOCK_RESERVED";
     public static final String SUCCESS = "SUCCESS";
     public static final String ERROR = "ERROR";
+    public static final String COMPENSATION_PREFIX = "COMPENSATE:";
 
     private final ProductRepository products;
     private final ProcessedEventRepository processed;
@@ -43,8 +48,9 @@ public class ReceiveKafkaMessage {
 
     /**
      * Idempotent, all-or-nothing stock reservation. One DB transaction covers the processed-event record and every
-     * stock change, and it commits only after the broker acknowledged the result event. If anything fails, nothing is
-     * committed and the record is retried.
+     * stock change, and it commits only after the broker acknowledged the downstream event. On success, forwards a
+     * fresh event to {@code SHOP_STOCK_RESERVED_TOPIC} for payment settlement; on failure, publishes {@code ERROR} to
+     * {@code SHOP_TOPIC_EVENT}.
      */
     @RetryableTopic(
             attempts = "${shop.retry.attempts:4}",
@@ -62,15 +68,22 @@ public class ReceiveKafkaMessage {
         }
 
         boolean allReserved = reserveAllItems(shop);
-        String status = allReserved ? SUCCESS : ERROR;
+        String targetTopic = allReserved ? STOCK_RESERVED_TOPIC : EVENT_TOPIC;
+        String status = allReserved ? STOCK_RESERVED : ERROR;
+        String outboundEventId = allReserved ? UUID.randomUUID().toString() : shop.eventId();
 
-        LOGGER.info("Order [{}] (event {}) validated: {}", shop.identifier(), shop.eventId(), status);
+        LOGGER.info(
+                "Order [{}] (event {}) validated: {} -> topic [{}]",
+                shop.identifier(),
+                shop.eventId(),
+                status,
+                targetTopic);
 
         var result = new ShopDTO(
-                shop.eventId(), shop.identifier(), shop.dateShop(), status, shop.buyerIdentifier(), shop.items());
+                outboundEventId, shop.identifier(), shop.dateShop(), status, shop.buyerIdentifier(), shop.items());
 
         try {
-            kafka.send(EVENT_TOPIC, shop.identifier(), result).get();
+            kafka.send(targetTopic, shop.identifier(), result).get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while publishing result of event " + shop.eventId(), e);

@@ -1,70 +1,40 @@
 package com.example.main.controller;
 
 import com.example.main.dto.ShopDTO;
-import com.example.main.model.OutboxEvent;
-import com.example.main.model.Shop;
-import com.example.main.model.ShopStatus;
-import com.example.main.repository.OutboxEventRepository;
-import com.example.main.repository.ShopRepository;
-import java.time.LocalDate;
+import com.example.main.service.ShopService;
 import java.util.List;
-import java.util.UUID;
-import org.springframework.http.HttpStatus;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.server.ResponseStatusException;
-import tools.jackson.databind.ObjectMapper;
 
 @RestController
 @RequestMapping("/shop")
 public class ShopController {
 
     public static final String SHOP_TOPIC = "SHOP_TOPIC";
+    public static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
 
-    private final ShopRepository shopRepository;
-    private final OutboxEventRepository outboxRepository;
-    private final ObjectMapper objectMapper;
+    private final ShopService shopService;
 
-    public ShopController(
-            ShopRepository shopRepository, OutboxEventRepository outboxRepository, ObjectMapper objectMapper) {
-        this.shopRepository = shopRepository;
-        this.outboxRepository = outboxRepository;
-        this.objectMapper = objectMapper;
+    public ShopController(ShopService shopService) {
+        this.shopService = shopService;
     }
 
     @GetMapping
-    @Transactional(readOnly = true)
     public List<ShopDTO> getShop() {
-        return shopRepository.findAll().stream().map(ShopDTO::convert).toList();
+        return shopService.findAll();
     }
 
     /**
-     * Transactional outbox: the PENDING shop and its outbox row commit (or roll back) together. The payload is
-     * serialized to JSON exactly once here; the relay forwards that string verbatim.
+     * Transactional outbox with optional {@code Idempotency-Key} protection at the HTTP edge.
      */
-    @PostMapping
-    @Transactional
-    public ShopDTO saveShop(@RequestBody ShopDTO request) {
-        if (request.items() == null || request.items().isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "An order needs at least one item");
-        }
-
-        var pending = new ShopDTO(
-                null,
-                UUID.randomUUID().toString(),
-                LocalDate.now(),
-                ShopStatus.PENDING,
-                request.buyerIdentifier(),
-                request.items());
-
-        var shop = Shop.convert(pending);
-        shop.getItems().forEach(item -> item.setShop(shop));
-
-        var event = ShopDTO.convert(shopRepository.save(shop), UUID.randomUUID().toString());
-
-        var payload = objectMapper.writeValueAsString(event);
-
-        outboxRepository.save(new OutboxEvent(event.eventId(), SHOP_TOPIC, event.identifier(), payload));
-        return event;
+    @PostMapping(produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> saveShop(
+            @RequestHeader(value = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey,
+            @RequestBody ShopDTO request) {
+        ShopService.OrderResponse response = shopService.saveShop(idempotencyKey, request);
+        return ResponseEntity.status(response.status())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(response.body());
     }
 }

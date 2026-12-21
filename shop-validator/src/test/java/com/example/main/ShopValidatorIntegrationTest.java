@@ -1,8 +1,13 @@
 package com.example.main;
 
 import static com.example.main.KafkaTestSupport.keyed;
+import static com.example.main.events.ReceiveKafkaMessage.COMPENSATION_PREFIX;
+import static com.example.main.events.ReceiveKafkaMessage.ERROR;
 import static com.example.main.events.ReceiveKafkaMessage.EVENT_TOPIC;
+import static com.example.main.events.ReceiveKafkaMessage.PAYMENT_FAILED_TOPIC;
 import static com.example.main.events.ReceiveKafkaMessage.SHOP_TOPIC;
+import static com.example.main.events.ReceiveKafkaMessage.STOCK_RESERVED;
+import static com.example.main.events.ReceiveKafkaMessage.STOCK_RESERVED_TOPIC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -30,7 +35,7 @@ import tools.jackson.databind.ObjectMapper;
 @SpringBootTest(properties = {"shop.retry.delay=100", "shop.retry.max-delay=200"})
 @EmbeddedKafka(
         partitions = 1,
-        topics = {SHOP_TOPIC, EVENT_TOPIC},
+        topics = {SHOP_TOPIC, STOCK_RESERVED_TOPIC, PAYMENT_FAILED_TOPIC, EVENT_TOPIC},
         bootstrapServersProperty = "spring.kafka.bootstrap-servers")
 @Import(TestcontainersConfig.class)
 @ExtendWith(OutputCaptureExtension.class)
@@ -52,19 +57,21 @@ class ShopValidatorIntegrationTest {
     ObjectMapper json;
 
     @Test
-    void duplicateEventIdReservesStockAndPublishesResultOnlyOnce() {
+    void duplicateEventIdReservesStockAndPublishesStockReservedOnlyOnce() {
         String product = newProduct("dup", 10);
         ShopDTO order = order(new ShopItemDTO(product, 3, 1f));
 
-        send(order);
-        send(order); // duplicate delivery of the same eventId
+        send(SHOP_TOPIC, order);
+        send(SHOP_TOPIC, order); // duplicate delivery of the same eventId
         drainWithMarker();
 
         assertThat(stockOf(product)).isEqualTo(7);
-        List<ShopDTO> results = results(order.identifier(), 1);
-        assertThat(results)
-                .singleElement()
-                .satisfies(r -> assertThat(r.status()).isEqualTo("SUCCESS"));
+        List<ShopDTO> reservedEvents = records(STOCK_RESERVED_TOPIC, order.identifier(), 1);
+        assertThat(reservedEvents).singleElement().satisfies(r -> {
+            assertThat(r.status()).isEqualTo(STOCK_RESERVED);
+            assertThat(r.eventId()).isNotBlank().isNotEqualTo(order.eventId());
+        });
+        assertThat(records(EVENT_TOPIC, order.identifier(), 1)).isEmpty();
     }
 
     @Test
@@ -73,10 +80,10 @@ class ShopValidatorIntegrationTest {
         String second = newProduct("b-partial", 1); // insufficient stock
         ShopDTO order = order(new ShopItemDTO(second, 5, 1f), new ShopItemDTO(first, 3, 1f));
 
-        send(order);
-        assertThat(results(order.identifier(), 1))
+        send(SHOP_TOPIC, order);
+        assertThat(records(EVENT_TOPIC, order.identifier(), 1))
                 .singleElement()
-                .satisfies(r -> assertThat(r.status()).isEqualTo("ERROR"));
+                .satisfies(r -> assertThat(r.status()).isEqualTo(ERROR));
 
         assertThat(stockOf(first)).isEqualTo(10); // no leaked reservation
         assertThat(stockOf(second)).isEqualTo(1);
@@ -84,12 +91,61 @@ class ShopValidatorIntegrationTest {
 
         // Restock, then replay the same event: it must not be re-evaluated (and approved).
         jdbc.update("update product set amount = 100 where identifier = ?", second);
-        send(order);
+        send(SHOP_TOPIC, order);
         drainWithMarker();
 
         assertThat(stockOf(first)).isEqualTo(10);
         assertThat(stockOf(second)).isEqualTo(100);
-        assertThat(results(order.identifier(), 2)).hasSize(1);
+        assertThat(records(EVENT_TOPIC, order.identifier(), 2)).hasSize(1);
+    }
+
+    @Test
+    void paymentFailedCompensatesInventoryAndPublishesErrorIdempotently() {
+        String first = newProduct("a-comp", 10);
+        String second = newProduct("b-comp", 20);
+        ShopDTO order = order(new ShopItemDTO(second, 5, 10f), new ShopItemDTO(first, 3, 20f));
+
+        send(SHOP_TOPIC, order);
+        List<ShopDTO> reserved = records(STOCK_RESERVED_TOPIC, order.identifier(), 1);
+        assertThat(reserved).hasSize(1);
+        assertThat(stockOf(first)).isEqualTo(7);
+        assertThat(stockOf(second)).isEqualTo(15);
+
+        // Even if the payment failure event carries the exact same eventId as the original reservation,
+        // the COMPENSATE: prefix prevents collisions in processed_events.
+        ShopDTO paymentFailed = new ShopDTO(
+                order.eventId(),
+                order.identifier(),
+                order.dateShop(),
+                "PAYMENT_FAILED",
+                order.buyerIdentifier(),
+                order.items());
+
+        send(PAYMENT_FAILED_TOPIC, paymentFailed);
+        send(PAYMENT_FAILED_TOPIC, paymentFailed); // duplicate compensation event must be ignored
+
+        List<ShopDTO> errorEvents = records(EVENT_TOPIC, order.identifier(), 1);
+        assertThat(errorEvents)
+                .singleElement()
+                .satisfies(r -> assertThat(r.status()).isEqualTo(ERROR));
+
+        // Send a marker compensation event on the same single partition to guarantee the duplicate was processed.
+        String markerProduct = newProduct("marker-comp", 5);
+        ShopDTO markerFailure = new ShopDTO(
+                UUID.randomUUID().toString(),
+                UUID.randomUUID().toString(),
+                LocalDate.now(),
+                "PAYMENT_FAILED",
+                "buyer",
+                List.of(new ShopItemDTO(markerProduct, 1, 1f)));
+        send(PAYMENT_FAILED_TOPIC, markerFailure);
+        assertThat(records(EVENT_TOPIC, markerFailure.identifier(), 1)).hasSize(1);
+
+        assertThat(stockOf(first)).isEqualTo(10);
+        assertThat(stockOf(second)).isEqualTo(20);
+        assertThat(processed.existsById(COMPENSATION_PREFIX + paymentFailed.eventId()))
+                .isTrue();
+        assertThat(records(EVENT_TOPIC, order.identifier(), 2)).hasSize(1);
     }
 
     @Test
@@ -121,7 +177,7 @@ class ShopValidatorIntegrationTest {
                 "PENDING",
                 "buyer",
                 List.of(new ShopItemDTO(product, 1, 1f)));
-        send(order);
+        send(SHOP_TOPIC, order);
 
         var dead = KafkaTestSupport.await(brokers(), DLT, keyed(order.identifier()), 1, TIMEOUT);
         assertThat(dead)
@@ -134,7 +190,8 @@ class ShopValidatorIntegrationTest {
                         && output.getOut().contains(order.identifier()));
 
         assertThat(stockOf(product)).isEqualTo(10);
-        assertThat(results(order.identifier(), 1)).isEmpty();
+        assertThat(records(EVENT_TOPIC, order.identifier(), 1)).isEmpty();
+        assertThat(records(STOCK_RESERVED_TOPIC, order.identifier(), 1)).isEmpty();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -163,29 +220,27 @@ class ShopValidatorIntegrationTest {
                 List.of(items));
     }
 
-    private void send(ShopDTO order) {
+    private void send(String topic, ShopDTO order) {
         KafkaTestSupport.send(
                 brokers(),
-                SHOP_TOPIC,
+                topic,
                 order.identifier(),
                 json.writeValueAsString(order).getBytes(StandardCharsets.UTF_8));
     }
 
     /**
-     * Sends a fresh order on the same single-partition topic and waits for its result: every record sent before it
-     * has then been fully processed.
+     * Sends a fresh order on the same single-partition topic and waits for its stock-reserved event: every record sent
+     * before it has then been fully processed.
      */
     private void drainWithMarker() {
         String product = newProduct("marker", 1);
         ShopDTO marker = order(new ShopItemDTO(product, 1, 1f));
-        send(marker);
-        assertThat(results(marker.identifier(), 1)).hasSize(1);
+        send(SHOP_TOPIC, marker);
+        assertThat(records(STOCK_RESERVED_TOPIC, marker.identifier(), 1)).hasSize(1);
     }
 
-    /** Results for {@code identifier}, waiting up to a few seconds for at least {@code expected} of them. */
-    private List<ShopDTO> results(String identifier, int expected) {
-        return KafkaTestSupport.await(brokers(), EVENT_TOPIC, keyed(identifier), expected, Duration.ofSeconds(5))
-                .stream()
+    private List<ShopDTO> records(String topic, String identifier, int expected) {
+        return KafkaTestSupport.await(brokers(), topic, keyed(identifier), expected, Duration.ofSeconds(5)).stream()
                 .map(ConsumerRecord::value)
                 .map(v -> json.readValue(v, ShopDTO.class))
                 .toList();

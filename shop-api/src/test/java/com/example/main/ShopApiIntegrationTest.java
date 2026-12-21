@@ -14,8 +14,13 @@ import com.example.main.model.Shop;
 import com.example.main.model.ShopItem;
 import com.example.main.repository.OutboxEventRepository;
 import com.example.main.repository.ShopRepository;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
@@ -31,7 +37,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.test.EmbeddedKafkaBroker;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -39,6 +48,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 @SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
             "outbox.poll-interval=3600000", // the scheduler fires once at startup; tests drive the relay explicitly
             "shop.retry.delay=100",
@@ -54,6 +64,11 @@ class ShopApiIntegrationTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final String DLT = ReceiveKafkaMessage.SHOP_TOPIC_EVENT_NAME + "-dlt";
+
+    private final HttpClient httpClient = HttpClient.newHttpClient();
+
+    @LocalServerPort
+    int port;
 
     @Autowired
     EmbeddedKafkaBroker broker;
@@ -71,6 +86,9 @@ class ShopApiIntegrationTest {
     OutboxEventRepository outbox;
 
     @Autowired
+    JdbcTemplate jdbc;
+
+    @Autowired
     TransactionTemplate tx;
 
     @Autowired
@@ -78,8 +96,10 @@ class ShopApiIntegrationTest {
 
     @Test
     void savesPendingShopWithOutboxEventAndRelaysRawJsonExactlyOnce() {
-        ShopDTO created = controller.saveShop(
-                new ShopDTO(null, null, null, null, "buyer-1", List.of(new ShopItemDTO("p-1", 2, 9.9f))));
+        ResponseEntity<String> response = controller.saveShop(
+                null, new ShopDTO(null, null, null, null, "buyer-1", List.of(new ShopItemDTO("p-1", 2, 9.9f))));
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        ShopDTO created = json.readValue(response.getBody(), ShopDTO.class);
 
         assertThat(shops.findByIdentifier(created.identifier()).getStatus()).isEqualTo("PENDING");
 
@@ -100,6 +120,84 @@ class ShopApiIntegrationTest {
         assertThat(value.isObject()).isTrue();
         assertThat(value.get("eventId").asString()).isEqualTo(created.eventId());
         assertThat(value.get("status").asString()).isEqualTo("PENDING");
+    }
+
+    @Test
+    void concurrentRequestsWithSameIdempotencyKeyPersistOnlyOneOrderAndMismatchReturns422() throws Exception {
+        String idempotencyKey = "idem-concurrent-" + UUID.randomUUID();
+        String buyer = "buyer-idem-" + UUID.randomUUID();
+        ShopDTO payload = new ShopDTO(null, null, null, null, buyer, List.of(new ShopItemDTO("p-idem", 2, 19.5f)));
+        String payloadJson = json.writeValueAsString(payload);
+
+        int concurrency = 10;
+        CountDownLatch ready = new CountDownLatch(concurrency);
+        CountDownLatch start = new CountDownLatch(1);
+
+        List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
+        try (var executor = Executors.newFixedThreadPool(concurrency)) {
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(CompletableFuture.supplyAsync(
+                        () -> {
+                            ready.countDown();
+                            try {
+                                start.await(10, TimeUnit.SECONDS);
+                                return postShop(idempotencyKey, payloadJson);
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        },
+                        executor));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            List<HttpResponse<String>> responses = futures.stream()
+                    .map(f -> f.orTimeout(15, TimeUnit.SECONDS).join())
+                    .toList();
+
+            assertThat(responses).allSatisfy(r -> assertThat(r.statusCode()).isEqualTo(200));
+
+            Set<String> identifiers = responses.stream()
+                    .map(r -> json.readValue(r.body(), ShopDTO.class).identifier())
+                    .collect(Collectors.toSet());
+            assertThat(identifiers).hasSize(1);
+
+            String onlyOrderId = identifiers.iterator().next();
+            Integer persistedShops =
+                    jdbc.queryForObject("select count(*) from shop where buyer_identifier = ?", Integer.class, buyer);
+            Integer persistedOutbox = jdbc.queryForObject(
+                    "select count(*) from outbox_events where message_key = ?", Integer.class, onlyOrderId);
+            assertThat(persistedShops).isEqualTo(1);
+            assertThat(persistedOutbox).isEqualTo(1);
+
+            // Reusing the same key with a different payload must fail with 422 Unprocessable Entity.
+            ShopDTO differentPayload =
+                    new ShopDTO(null, null, null, null, buyer, List.of(new ShopItemDTO("p-idem", 99, 19.5f)));
+            HttpResponse<String> mismatchResponse = postShop(idempotencyKey, json.writeValueAsString(differentPayload));
+            assertThat(mismatchResponse.statusCode()).isEqualTo(422);
+
+            Integer shopsAfterMismatch =
+                    jdbc.queryForObject("select count(*) from shop where buyer_identifier = ?", Integer.class, buyer);
+            assertThat(shopsAfterMismatch).isEqualTo(1);
+
+            poller.publishPending(); // leave no unpublished outbox rows for subsequent poller-locking tests
+        }
+    }
+
+    @Test
+    void inProgressIdempotencyKeyReturns409Conflict() throws Exception {
+        String idempotencyKey = "idem-in-progress-" + UUID.randomUUID();
+        jdbc.update(
+                "insert into idempotency_keys (idempotency_key, request_hash, status, created_at, expires_at)"
+                        + " values (?, ?, 'IN_PROGRESS', now(), ?)",
+                idempotencyKey,
+                "a".repeat(64),
+                java.sql.Timestamp.from(Instant.now().plus(Duration.ofHours(1))));
+
+        ShopDTO payload =
+                new ShopDTO(null, null, null, null, "buyer-conflict", List.of(new ShopItemDTO("p-1", 1, 10f)));
+        HttpResponse<String> response = postShop(idempotencyKey, json.writeValueAsString(payload));
+        assertThat(response.statusCode()).isEqualTo(409);
     }
 
     @Test
@@ -189,6 +287,17 @@ class ShopApiIntegrationTest {
                         inserted.stream().filter(id -> !firstIds.contains(id)).toList());
 
         outbox.deleteAllById(inserted); // keep these out of the relay used by other tests
+    }
+
+    private HttpResponse<String> postShop(String idempotencyKey, String body) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/shop"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (idempotencyKey != null) {
+            builder.header(ShopController.IDEMPOTENCY_KEY_HEADER, idempotencyKey);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private String brokers() {

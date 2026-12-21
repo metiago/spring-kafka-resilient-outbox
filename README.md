@@ -1,6 +1,6 @@
 # Spring Boot Kafka Workflow Reliability
 
-Two Spring Boot 4 (Java 25) microservices (`shop-api` and `shop-validator`) demonstrating reliable Kafka event workflows with a Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic idempotent inventory reservation (`INSERT ... ON CONFLICT DO NOTHING` + compensating rollbacks), bounded `@RetryableTopic` retries, and Dead-Letter Topic handling.
+Three Spring Boot 4 (Java 25) microservices (`shop-api`, `shop-validator`, and `shop-payment`) demonstrating reliable Kafka event workflows with HTTP `Idempotency-Key` protection, a Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic idempotent inventory reservation (`INSERT ... ON CONFLICT DO NOTHING`), a Double-Entry Ledger payment engine with sorted row-level locking (`SELECT ... FOR UPDATE`), choreographed Saga compensation on payment failure, bounded `@RetryableTopic` retries, and Dead-Letter Topic handling.
 
 ## Local run
 
@@ -10,18 +10,20 @@ Start PostgreSQL 17, Adminer (`http://localhost:8082`), and Apache Kafka 3.9 (KR
 docker compose up -d
 ```
 
-Run both services in separate terminals:
+Run all three services in separate terminals:
 
 ```bash
 mvn -f shop-api/pom.xml spring-boot:run
 mvn -f shop-validator/pom.xml spring-boot:run
+mvn -f shop-payment/pom.xml spring-boot:run
 ```
 
-Submit an order using one of the products seeded by `shop-validator/src/main/resources/data.sql` (`123456789` or `987654321`):
+Submit an order using one of the products seeded by `shop-validator/src/main/resources/data.sql` (`123456789` or `987654321`) and accounts seeded by `shop-payment/src/main/resources/data.sql` (`buyer-123` with balance `500.0000`, or `buyer-broke` with balance `10.0000` to trigger Saga compensation):
 
 ```bash
 curl -X POST http://localhost:8080/shop \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: order-001" \
   -d '{
     "buyerIdentifier": "buyer-123",
     "items": [

@@ -22,3 +22,12 @@ create table if not exists outbox_events (
     published boolean not null default false
 );
 create index if not exists idx_outbox_events_unpublished on outbox_events (id) where published = false;
+create table if not exists idempotency_keys (
+    idempotency_key varchar(128) primary key,
+    request_hash varchar(64) not null,
+    status varchar(20) not null,
+    response_status int,
+    response_body text,
+    created_at timestamptz not null default now(),
+    expires_at timestamptz not null
+);
