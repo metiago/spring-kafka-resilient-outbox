@@ -1,57 +1,47 @@
-# Spring Boot Kafka Workflow Reliability
+# Resilient Event-Driven Workflows with Spring Boot, Kafka, Debezium & RabbitMQ
 
-Three Spring Boot 4 (Java 25) microservices (`shop-api`, `shop-validator`, and `shop-payment`) demonstrating reliable Kafka event workflows with HTTP `Idempotency-Key` protection, a Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic idempotent inventory reservation (`INSERT ... ON CONFLICT DO NOTHING`), a Double-Entry Ledger payment engine with sorted row-level locking (`SELECT ... FOR UPDATE`), choreographed Saga compensation on payment failure, bounded `@RetryableTopic` retries, and Dead-Letter Topic handling.
+Four Spring Boot 4.2 (Java 25) microservices demonstrating production-grade reliability patterns across **Apache Kafka 3.9**, **Debezium Server 3.0**, **RabbitMQ 4**, and **PostgreSQL 17**.
 
-## Local run
+## Blog Series
 
-Start PostgreSQL 17, Adminer (`http://localhost:8082`), and Apache Kafka 3.9 (KRaft):
+1. **Part 1 — Kafka Core Reliability:** Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic `processed_events` deduplication, deadlock-safe inventory reservation, and bounded `@RetryableTopic` + DLT handling ([Tag `part-1`](https://github.com)).
+2. **Part 2 — Edge Idempotency & Money Movement:** HTTP `Idempotency-Key` protection, `shop-payment` Double-Entry Ledger with sorted row locks, and choreographed Saga inventory compensation ([Tag `part-2`](https://github.com)).
+3. **Part 3 — DLT Operations, CDC & RabbitMQ:** Auditable `/admin/dlt` redrive/discard API, optional Debezium WAL streaming, and standalone `shop-rabbitmq` Quorum Queue implementation ([Tag `part-3`](https://github.com)).
 
+## Modules
+
+* **`shop-api` (port `8080`):** Order entry point with HTTP `Idempotency-Key`, Transactional Outbox (polling or Debezium CDC), status listener, and `/admin/dlt` recovery endpoints.
+* **`shop-validator` (port `8081`):** Idempotent inventory reservation, compensating stock rollback on payment failure, and `/admin/dlt` recovery endpoints.
+* **`shop-payment` (port `8083`):** Zero-sum Double-Entry Ledger settlement with pessimistic sorted account locking.
+* **`shop-rabbitmq` (port `8084`):** Standalone proof using RabbitMQ 4 Quorum Queues, publisher confirms, native DLX/TTL delayed retries, and `x-death` retry bounds.
+
+## Local Run Modes
+
+### Mode A: Full Kafka Saga (Default Polling Outbox)
 ```bash
 docker compose up -d
-```
-
-Run all three services in separate terminals:
-
-```bash
 mvn -f shop-api/pom.xml spring-boot:run
 mvn -f shop-validator/pom.xml spring-boot:run
 mvn -f shop-payment/pom.xml spring-boot:run
 ```
 
-Submit an order using one of the products seeded by `shop-validator/src/main/resources/data.sql` (`123456789` or `987654321`) and accounts seeded by `shop-payment/src/main/resources/data.sql` (`buyer-123` with balance `500.0000`, or `buyer-broke` with balance `10.0000` to trigger Saga compensation):
-
+### Mode B: Kafka Saga with Debezium CDC
 ```bash
-curl -X POST http://localhost:8080/shop \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: order-001" \
-  -d '{
-    "buyerIdentifier": "buyer-123",
-    "items": [
-      {
-        "productIdentifier": "123456789",
-        "amount": 2,
-        "price": 49.90
-      }
-    ]
-  }'
+docker compose --profile cdc up -d
+mvn -f shop-api/pom.xml spring-boot:run -Dspring-boot.run.profiles=cdc
+mvn -f shop-validator/pom.xml spring-boot:run
+mvn -f shop-payment/pom.xml spring-boot:run
 ```
 
-Inspect order statuses:
-
+### Mode C: Standalone RabbitMQ Quorum Queues
 ```bash
-curl http://localhost:8080/shop
+docker compose --profile rabbitmq up -d
+mvn -f shop-rabbitmq/pom.xml spring-boot:run
 ```
 
-## Integration tests
-
-Requires Docker (for PostgreSQL Testcontainers; Kafka runs embedded via `spring-kafka-test`):
+## Integration Tests & Formatting
 
 ```bash
 mvn test
-```
-
-Check code formatting (Palantir Java Format via Spotless):
-
-```bash
 mvn spotless:check
 ```
