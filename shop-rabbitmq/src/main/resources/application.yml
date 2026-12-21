@@ -1,0 +1,33 @@
+server:
+  port: 8084
+
+spring:
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/shop_rabbitmq}
+    username: ${DATABASE_USER:shop}
+    password: ${DATABASE_PASSWORD:shop}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  sql:
+    init:
+      mode: always
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:shop}
+    password: ${RABBITMQ_PASSWORD:shop}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    listener:
+      simple:
+        default-requeue-rejected: false
+
+outbox:
+  poll-interval: 1000
+  batch-size: 100
+
+shop:
+  rabbit:
+    retry-ttl-ms: 1000
+    max-retries: 2

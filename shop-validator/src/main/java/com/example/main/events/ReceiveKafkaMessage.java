@@ -4,6 +4,7 @@ import com.example.main.dto.ShopDTO;
 import com.example.main.dto.ShopItemDTO;
 import com.example.main.repository.ProcessedEventRepository;
 import com.example.main.repository.ProductRepository;
+import com.example.main.service.DeadLetterService;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.UUID;
@@ -38,12 +39,17 @@ public class ReceiveKafkaMessage {
     private final ProductRepository products;
     private final ProcessedEventRepository processed;
     private final KafkaTemplate<String, ShopDTO> kafka;
+    private final DeadLetterService deadLetterService;
 
     public ReceiveKafkaMessage(
-            ProductRepository products, ProcessedEventRepository processed, KafkaTemplate<String, ShopDTO> kafka) {
+            ProductRepository products,
+            ProcessedEventRepository processed,
+            KafkaTemplate<String, ShopDTO> kafka,
+            DeadLetterService deadLetterService) {
         this.products = products;
         this.processed = processed;
         this.kafka = kafka;
+        this.deadLetterService = deadLetterService;
     }
 
     /**
@@ -119,7 +125,10 @@ public class ReceiveKafkaMessage {
     public void handleDlt(
             @Payload(required = false) ShopDTO payload,
             @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(value = KafkaHeaders.ORIGINAL_TOPIC, required = false) String originalTopic,
+            @Header(value = KafkaHeaders.RECEIVED_KEY, required = false) String messageKey,
             @Header(value = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String exceptionMessage) {
         LOGGER.error("Message routed to DLT [{}]. Payload: {}. Reason: {}", topic, payload, exceptionMessage);
+        deadLetterService.record(originalTopic, topic, messageKey, payload, exceptionMessage);
     }
 }

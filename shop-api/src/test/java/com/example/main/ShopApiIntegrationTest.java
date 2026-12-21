@@ -5,13 +5,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.example.main.controller.ShopController;
+import com.example.main.dto.DeadLetterEventDTO;
 import com.example.main.dto.ShopDTO;
 import com.example.main.dto.ShopItemDTO;
 import com.example.main.events.OutboxPoller;
 import com.example.main.events.ReceiveKafkaMessage;
+import com.example.main.model.DeadLetterStatus;
 import com.example.main.model.OutboxEvent;
 import com.example.main.model.Shop;
 import com.example.main.model.ShopItem;
+import com.example.main.repository.DeadLetterEventRepository;
 import com.example.main.repository.OutboxEventRepository;
 import com.example.main.repository.ShopRepository;
 import java.net.URI;
@@ -84,6 +87,9 @@ class ShopApiIntegrationTest {
 
     @Autowired
     OutboxEventRepository outbox;
+
+    @Autowired
+    DeadLetterEventRepository deadLetters;
 
     @Autowired
     JdbcTemplate jdbc;
@@ -287,6 +293,106 @@ class ShopApiIntegrationTest {
                         inserted.stream().filter(id -> !firstIds.contains(id)).toList());
 
         outbox.deleteAllById(inserted); // keep these out of the relay used by other tests
+    }
+
+    @Test
+    void dltEventIsPersistedAndRedrivenOnceAfterFixingMissingOrder() throws Exception {
+        String missingShopId = "redrive-" + UUID.randomUUID();
+        sendStatus(missingShopId, "SUCCESS");
+
+        DeadLetterEventDTO unresolved = awaitUnresolvedDltForKey(missingShopId);
+        assertThat(unresolved.originalTopic()).isEqualTo(ReceiveKafkaMessage.SHOP_TOPIC_EVENT_NAME);
+        assertThat(unresolved.dltTopic()).isEqualTo(DLT);
+        assertThat(unresolved.status()).isEqualTo(DeadLetterStatus.UNRESOLVED);
+        assertThat(unresolved.exceptionMessage()).contains("Unknown shop " + missingShopId);
+        assertThat(unresolved.resolvedAt()).isNull();
+        assertThat(json.readTree(unresolved.payload()).isObject()).isTrue();
+
+        // Fix the root cause by seeding the missing PENDING shop before redriving.
+        persistPendingShopWithIdentifier(missingShopId);
+
+        HttpResponse<String> redriveResponse = postAdminDlt(unresolved.id(), "redrive");
+        assertThat(redriveResponse.statusCode()).isEqualTo(200);
+        DeadLetterEventDTO retried = json.readValue(redriveResponse.body(), DeadLetterEventDTO.class);
+        assertThat(retried.status()).isEqualTo(DeadLetterStatus.RETRIED);
+        assertThat(retried.resolvedAt()).isNotNull();
+
+        await().atMost(TIMEOUT).until(() -> "SUCCESS".equals(statusOf(missingShopId)));
+
+        assertThat(fetchUnresolvedDlt()).noneMatch(e -> e.id().equals(unresolved.id()));
+
+        // A second redrive of an already-resolved DLT event must fail with 409 Conflict.
+        HttpResponse<String> secondRedrive = postAdminDlt(unresolved.id(), "redrive");
+        assertThat(secondRedrive.statusCode()).isEqualTo(409);
+    }
+
+    @Test
+    void dltDiscardMarksEventDiscardedAndTransitionsPendingOrderToError() throws Exception {
+        String stuckShopId = "discard-" + UUID.randomUUID();
+        sendStatus(stuckShopId, "SUCCESS");
+
+        DeadLetterEventDTO unresolved = awaitUnresolvedDltForKey(stuckShopId);
+
+        // Seed the stuck PENDING order so discarding the DLT event transitions it to ERROR.
+        persistPendingShopWithIdentifier(stuckShopId);
+
+        HttpResponse<String> discardResponse = postAdminDlt(unresolved.id(), "discard");
+        assertThat(discardResponse.statusCode()).isEqualTo(200);
+        DeadLetterEventDTO discarded = json.readValue(discardResponse.body(), DeadLetterEventDTO.class);
+        assertThat(discarded.status()).isEqualTo(DeadLetterStatus.DISCARDED);
+        assertThat(discarded.resolvedAt()).isNotNull();
+        assertThat(statusOf(stuckShopId)).isEqualTo("ERROR");
+
+        // Re-discarding or redriving a discarded DLT event must fail with 409 Conflict.
+        assertThat(postAdminDlt(unresolved.id(), "discard").statusCode()).isEqualTo(409);
+        assertThat(postAdminDlt(unresolved.id(), "redrive").statusCode()).isEqualTo(409);
+    }
+
+    private DeadLetterEventDTO awaitUnresolvedDltForKey(String messageKey) {
+        await().atMost(TIMEOUT)
+                .until(() -> deadLetters.findByStatusOrderByCreatedAtAsc(DeadLetterStatus.UNRESOLVED).stream()
+                        .anyMatch(e -> messageKey.equals(e.getMessageKey())));
+        try {
+            return fetchUnresolvedDlt().stream()
+                    .filter(e -> messageKey.equals(e.messageKey()))
+                    .findFirst()
+                    .orElseThrow();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private List<DeadLetterEventDTO> fetchUnresolvedDlt() throws Exception {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/admin/dlt"))
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return List.of(json.readValue(response.body(), DeadLetterEventDTO[].class));
+    }
+
+    private HttpResponse<String> postAdminDlt(UUID id, String action) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/admin/dlt/" + id + "/" + action))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String persistPendingShopWithIdentifier(String identifier) {
+        Shop shop = new Shop();
+        shop.setIdentifier(identifier);
+        shop.setStatus("PENDING");
+        shop.setDateShop(LocalDate.now());
+        shop.setBuyerIdentifier("buyer");
+        ShopItem item = new ShopItem();
+        item.setProductIdentifier("p-1");
+        item.setAmount(1);
+        item.setPrice(1f);
+        item.setShop(shop);
+        shop.setItems(List.of(item));
+        return shops.save(shop).getIdentifier();
     }
 
     private HttpResponse<String> postShop(String idempotencyKey, String body) throws Exception {

@@ -13,6 +13,7 @@
         <module>shop-api</module>
         <module>shop-validator</module>
         <module>shop-payment</module>
+        <module>shop-rabbitmq</module>
     </modules>
 
     <build>

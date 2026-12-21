@@ -4,6 +4,7 @@ import com.example.main.dto.ShopDTO;
 import com.example.main.model.Shop;
 import com.example.main.model.ShopStatus;
 import com.example.main.repository.ShopRepository;
+import com.example.main.service.DeadLetterService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.BackOff;
@@ -24,9 +25,11 @@ public class ReceiveKafkaMessage {
     public static final String SHOP_TOPIC_EVENT_NAME = "SHOP_TOPIC_EVENT";
 
     private final ShopRepository shopRepository;
+    private final DeadLetterService deadLetterService;
 
-    public ReceiveKafkaMessage(ShopRepository shopRepository) {
+    public ReceiveKafkaMessage(ShopRepository shopRepository, DeadLetterService deadLetterService) {
         this.shopRepository = shopRepository;
+        this.deadLetterService = deadLetterService;
     }
 
     @RetryableTopic(
@@ -70,8 +73,11 @@ public class ReceiveKafkaMessage {
     public void handleDlt(
             @Payload(required = false) ShopDTO payload,
             @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(value = KafkaHeaders.ORIGINAL_TOPIC, required = false) String originalTopic,
+            @Header(value = KafkaHeaders.RECEIVED_KEY, required = false) String messageKey,
             @Header(value = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String exceptionMessage) {
 
         LOGGER.error("Message routed to DLT [{}]. Payload: {}. Reason: {}", topic, payload, exceptionMessage);
+        deadLetterService.record(originalTopic, topic, messageKey, payload, exceptionMessage);
     }
 }

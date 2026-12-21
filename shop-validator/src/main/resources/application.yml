@@ -17,10 +17,12 @@ spring:
     producer:
       acks: all
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      value-serializer: org.springframework.kafka.support.serializer.DelegatingByTopicSerializer
       properties:
         enable.idempotence: true
         spring.json.add.type.headers: false
+        spring.kafka.value.serialization.bytopic.config: SHOP_TOPIC:org.apache.kafka.common.serialization.StringSerializer, SHOP_PAYMENT_FAILED_TOPIC:org.apache.kafka.common.serialization.StringSerializer
+        spring.kafka.value.serialization.bytopic.default: org.springframework.kafka.support.serializer.JacksonJsonSerializer
     consumer:
       group-id: shop-validator
       auto-offset-reset: earliest

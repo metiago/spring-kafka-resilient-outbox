@@ -11,9 +11,17 @@ import static com.example.main.events.ReceiveKafkaMessage.STOCK_RESERVED_TOPIC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import com.example.main.dto.DeadLetterEventDTO;
 import com.example.main.dto.ShopDTO;
 import com.example.main.dto.ShopItemDTO;
+import com.example.main.model.DeadLetterEvent;
+import com.example.main.model.DeadLetterStatus;
+import com.example.main.repository.DeadLetterEventRepository;
 import com.example.main.repository.ProcessedEventRepository;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -26,13 +34,16 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.test.EmbeddedKafkaBroker;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import tools.jackson.databind.ObjectMapper;
 
-@SpringBootTest(properties = {"shop.retry.delay=100", "shop.retry.max-delay=200"})
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"shop.retry.delay=100", "shop.retry.max-delay=200"})
 @EmbeddedKafka(
         partitions = 1,
         topics = {SHOP_TOPIC, STOCK_RESERVED_TOPIC, PAYMENT_FAILED_TOPIC, EVENT_TOPIC},
@@ -44,6 +55,11 @@ class ShopValidatorIntegrationTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final String DLT = SHOP_TOPIC + "-dlt";
 
+    private final HttpClient httpClient = HttpClient.newHttpClient();
+
+    @LocalServerPort
+    int port;
+
     @Autowired
     EmbeddedKafkaBroker broker;
 
@@ -52,6 +68,9 @@ class ShopValidatorIntegrationTest {
 
     @Autowired
     ProcessedEventRepository processed;
+
+    @Autowired
+    DeadLetterEventRepository deadLetters;
 
     @Autowired
     ObjectMapper json;
@@ -192,6 +211,49 @@ class ShopValidatorIntegrationTest {
         assertThat(stockOf(product)).isEqualTo(10);
         assertThat(records(EVENT_TOPIC, order.identifier(), 1)).isEmpty();
         assertThat(records(STOCK_RESERVED_TOPIC, order.identifier(), 1)).isEmpty();
+
+        await().atMost(TIMEOUT)
+                .until(() -> deadLetters.findByStatusOrderByCreatedAtAsc(DeadLetterStatus.UNRESOLVED).stream()
+                        .anyMatch(e -> order.identifier().equals(e.getMessageKey())));
+    }
+
+    @Test
+    void validatorDltAdminRedriveRepublishesRawJsonCleanlyAndRejectsRepeatRedrive() throws Exception {
+        String product = newProduct("redrive-val", 10);
+        ShopDTO order = order(new ShopItemDTO(product, 4, 5f));
+        String rawJson = json.writeValueAsString(order);
+
+        DeadLetterEvent saved = deadLetters.save(
+                new DeadLetterEvent(SHOP_TOPIC, DLT, order.identifier(), rawJson, "Simulated transient failure"));
+
+        HttpRequest listReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/admin/dlt"))
+                .GET()
+                .build();
+        HttpResponse<String> listResp = httpClient.send(listReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(listResp.statusCode()).isEqualTo(200);
+        List<DeadLetterEventDTO> unresolved = List.of(json.readValue(listResp.body(), DeadLetterEventDTO[].class));
+        assertThat(unresolved).anyMatch(e -> e.id().equals(saved.getId()));
+
+        HttpRequest redriveReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/admin/dlt/" + saved.getId() + "/redrive"))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> redriveResp = httpClient.send(redriveReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(redriveResp.statusCode()).isEqualTo(200);
+        DeadLetterEventDTO retried = json.readValue(redriveResp.body(), DeadLetterEventDTO.class);
+        assertThat(retried.status()).isEqualTo(DeadLetterStatus.RETRIED);
+        assertThat(retried.resolvedAt()).isNotNull();
+
+        List<ShopDTO> reservedEvents = records(STOCK_RESERVED_TOPIC, order.identifier(), 1);
+        assertThat(reservedEvents)
+                .singleElement()
+                .satisfies(r -> assertThat(r.status()).isEqualTo(STOCK_RESERVED));
+        assertThat(stockOf(product)).isEqualTo(6);
+
+        // Calling redrive a second time must return 409 Conflict.
+        HttpResponse<String> duplicateRedrive = httpClient.send(redriveReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(duplicateRedrive.statusCode()).isEqualTo(409);
     }
 
     // ---------------------------------------------------------------------------------------------------------------

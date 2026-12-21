@@ -28,5 +28,7 @@ spring:
         spring.json.use.type.headers: false
 
 outbox:
+  poller:
+    enabled: true
   poll-interval: 1000
   batch-size: 100
