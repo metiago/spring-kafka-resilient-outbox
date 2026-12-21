@@ -4,9 +4,9 @@ Four Spring Boot 4.2 (Java 25) microservices demonstrating production-grade reli
 
 ## Blog Series
 
-1. **Part 1 — Kafka Core Reliability:** Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic `processed_events` deduplication, deadlock-safe inventory reservation, and bounded `@RetryableTopic` + DLT handling ([Tag `part-1`](https://github.com)).
-2. **Part 2 — Edge Idempotency & Money Movement:** HTTP `Idempotency-Key` protection, `shop-payment` Double-Entry Ledger with sorted row locks, and choreographed Saga inventory compensation ([Tag `part-2`](https://github.com)).
-3. **Part 3 — DLT Operations, CDC & RabbitMQ:** Auditable `/admin/dlt` redrive/discard API, optional Debezium WAL streaming, and standalone `shop-rabbitmq` Quorum Queue implementation ([Tag `part-3`](https://github.com)).
+1. **Part 1 — Kafka Core Reliability:** Transactional Outbox (`FOR UPDATE SKIP LOCKED`), atomic `processed_events` deduplication, deadlock-safe inventory reservation, and bounded `@RetryableTopic` + DLT handling ([Tag `part-1`](https://github.com/metiago/spring-kafka-resilient-outbox/releases/tag/part-1)).
+2. **Part 2 — Edge Idempotency & Money Movement:** HTTP `Idempotency-Key` protection, `shop-payment` Double-Entry Ledger with sorted row locks, and choreographed Saga inventory compensation ([Tag `part-2`](https://github.com/metiago/spring-kafka-resilient-outbox/releases/tag/part-2)).
+3. **Part 3 — DLT Operations, CDC & RabbitMQ:** Auditable `/admin/dlt` redrive/discard API, optional Debezium WAL streaming, and standalone `shop-rabbitmq` Quorum Queue implementation ([Tag `part-3`](https://github.com/metiago/spring-kafka-resilient-outbox/releases/tag/part-3)).
 
 ## Modules
 
